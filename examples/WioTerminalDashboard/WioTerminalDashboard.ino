@@ -9,17 +9,19 @@
                    was last heard, newest first
       Environment  temperature, humidity, dew point and pressure from nodes with
                    sensors, as a weather station view for the best-equipped node
-      Air quality  PM2.5, PM10, CO2, VOC and formaldehyde from nodes with sensors
+      Air quality  PM2.5, PM10, CO2, VOC and formaldehyde from nodes with sensors,
+                   plus the EPA Air Quality Index for nodes that report often enough
 
     Dew point is computed here from temperature and humidity, not reported: no
-    Meshtastic sensor sends it. Air quality is shown as the values the node reported,
-    not as an AQI: that index
-    is defined on a 24 hour average, and even its realtime form wants twelve hourly
-    values, which is far more history than arrives over the mesh. Note VOC is
+    Meshtastic sensor sends it. The AQI is EPA's NowCast, which wants twelve hourly
+    particulate averages: the sketch builds them as readings arrive and rebuilds them
+    from the flash log at boot, so a node reporting every couple of minutes earns an
+    index again within minutes of a reflash rather than half a day. Note VOC is
     Sensirion's index, where 100 is that node's own 24 hour baseline rather than a
     fixed scale, so it says whether one node's air changed, not how two compare.
 
-    The 5-way switch changes page (left/right) and scrolls (up/down). The three top
+    The 5-way switch changes page (left/right), scrolls (up/down), and pressed in
+    shows the detail view on the Environment and Air quality pages. The three top
     buttons jump to a page: left is Radio, middle is Nodes, right is Environment.
     Air quality is reached with the 5-way switch.
 
@@ -42,7 +44,7 @@
 
     Readings are logged to the Wio's 4 MB QSPI flash as /telemetry.csv, so the trend
     survives a reboot or a reflash: the QSPI is a separate chip from the one the sketch
-    is flashed to. Type "dump" or "stats" on the USB serial port to read the log back.
+    is flashed to. Type "dump", "stats" or "aqi" on the USB serial port to read the log back.
     The flash has to carry a FAT filesystem already; if it doesn't, logging stays off and
     the dashboard still runs. Adafruit's SdFat_format example lays one down.
 
