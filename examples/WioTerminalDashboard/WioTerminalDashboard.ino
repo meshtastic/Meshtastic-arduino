@@ -7,10 +7,13 @@
                    online node count and packet counts
       Nodes        every node with its battery, channel use, airtime and when it
                    was last heard, newest first
-      Environment  temperature, humidity and pressure from nodes with sensors
+      Environment  temperature, humidity, dew point and pressure from nodes with
+                   sensors, as a weather station view for the best-equipped node
       Air quality  PM2.5, PM10, CO2, VOC and formaldehyde from nodes with sensors
 
-    Air quality is shown as the values the node reported, not as an AQI: that index
+    Dew point is computed here from temperature and humidity, not reported: no
+    Meshtastic sensor sends it. Air quality is shown as the values the node reported,
+    not as an AQI: that index
     is defined on a 24 hour average, and even its realtime form wants twelve hourly
     values, which is far more history than arrives over the mesh. Note VOC is
     Sensirion's index, where 100 is that node's own 24 hour baseline rather than a
@@ -37,8 +40,15 @@
     Pin numbers for other radios, and wiring diagrams, are on the serial module page:
     https://meshtastic.org/docs/configuration/module/serial/
 
+    Readings are logged to the Wio's 4 MB QSPI flash as /telemetry.csv, so the trend
+    survives a reboot or a reflash: the QSPI is a separate chip from the one the sketch
+    is flashed to. Type "dump" or "stats" on the USB serial port to read the log back.
+    The flash has to carry a FAT filesystem already; if it doesn't, logging stays off and
+    the dashboard still runs. Adafruit's SdFat_format example lays one down.
+
     Needs the Seeed SAMD boards package (board: Seeeduino Wio Terminal), which
-    includes the screen library. On any other board this sketch builds a stub that
+    includes the screen library, plus the Adafruit SPIFlash and SdFat - Adafruit Fork
+    libraries for the log. On any other board this sketch builds a stub that
     prints a note on the USB serial port.
 
     Created November 2026
@@ -51,6 +61,9 @@
 #include <Meshtastic.h>
 #include <meshtastic/telemetry.pb.h>
 #include "powered_logo.h"
+#include "weather_icons.h"
+#include <SdFat.h>
+#include <Adafruit_SPIFlash.h>
 
 // ---- Settings ------------------------------------------------------------------
 
@@ -62,6 +75,15 @@ static constexpr uint32_t kNodeReportIntervalMs = 10UL * 60 * 1000;
 // Until the first node list arrives, ask again this often.
 static constexpr uint32_t kNodeReportRetryMs = 30UL * 1000;
 static constexpr size_t kMaxNodes = 120;
+// Flash log. Appending moves the write head forward instead of hammering one sector, but
+// each sync rewrites the directory entry and the FAT, so syncs are spaced out: a power cut
+// or a reflash loses at most this much.
+static constexpr uint32_t kLogSyncMs = 5UL * 60 * 1000;
+static constexpr uint32_t kLogMaxBytes = 3UL * 1024 * 1024;  // of the 4 MB chip
+static constexpr uint32_t kHistScanBytes = 64UL * 1024;      // tail read to rebuild the trend
+static const char kLogPath[] = "/telemetry.csv";
+static const char kLogPrevPath[] = "/telemetry.1.csv";
+static const char kLogHeader[] = "epoch,node,name,tempC,rh,hpa,iaq,voc,pm25,pm10,co2,hcho";
 
 // ---- Data ----------------------------------------------------------------------
 
@@ -134,6 +156,182 @@ static void noteTime(uint32_t epoch) {
   if (epoch > nowEpoch()) {
     clockEpoch = epoch;
     clockMillis = millis();
+  }
+}
+
+// ---- Flash log -----------------------------------------------------------------
+
+static Adafruit_FlashTransport_QSPI flashTransport;
+static Adafruit_SPIFlash qspi(&flashTransport);
+static FatFileSystem fatfs;
+static File logFile;
+static bool logReady = false;
+static uint32_t logSyncedMs = 0;
+static uint32_t logRecords = 0;
+
+extern "C" char *sbrk(int i);
+static int freeRam() {
+  char top;
+  return &top - reinterpret_cast<char *>(sbrk(0));
+}
+
+static bool spriteOk = false;
+static uint32_t drawCount = 0;
+
+static bool logOpen() {
+  logFile = fatfs.open(kLogPath, FILE_WRITE);
+  if (!logFile) return false;
+  if (logFile.size() == 0) logFile.println(kLogHeader);
+  return true;
+}
+
+static void logBegin() {
+  if (!qspi.begin()) {
+    Serial.println("QSPI flash not found; telemetry logging off.");
+    return;
+  }
+  // Deliberately no auto-format: the chip may hold something else, and wiping it is the
+  // operator's call. Adafruit's SdFat_format example lays down a filesystem.
+  if (!fatfs.begin(&qspi)) {
+    Serial.println("QSPI flash has no filesystem; telemetry logging off.");
+    return;
+  }
+  if (!logOpen()) {
+    Serial.println("Could not open the log; telemetry logging off.");
+    return;
+  }
+  logReady = true;
+  logSyncedMs = millis();
+  Serial.print("Logging to ");
+  Serial.print(kLogPath);
+  Serial.print(", ");
+  Serial.print(logFile.size());
+  Serial.println(" bytes so far. Type dump or stats.");
+}
+
+static void logRotate() {
+  logFile.close();
+  fatfs.remove(kLogPrevPath);
+  fatfs.rename(kLogPath, kLogPrevPath);
+  logReady = logOpen();
+}
+
+// One line per reading. Blank columns for whatever this sensor doesn't report, so the
+// column count never changes and a reader can split on commas alone.
+static void logAppend(const NodeRow &row, bool env) {
+  if (!logReady) return;
+  uint32_t t = nowEpoch();
+  if (t == 0) return;  // no clock yet, and a row with no time is no use to a reader
+
+  char name[sizeof(row.shortName)];
+  strncpy(name, row.shortName, sizeof(name));
+  name[sizeof(name) - 1] = '\0';
+  for (char *c = name; *c; c++)
+    if (*c == ',' || *c == '"' || (uint8_t)*c < 0x20) *c = '_';
+
+  const float envVals[4] = {row.temperature, row.humidity, row.pressure, row.iaq};
+  const float aqVals[5] = {row.voc, row.pm25, row.pm100, row.co2, row.hcho};
+  logFile.print(t);
+  logFile.print(',');
+  logFile.print(row.num);
+  logFile.print(',');
+  logFile.print(name);
+  for (int i = 0; i < 4; i++) {
+    logFile.print(',');
+    if (env && !isnan(envVals[i])) logFile.print(envVals[i], 2);
+  }
+  for (int i = 0; i < 5; i++) {
+    logFile.print(',');
+    if (!env && !isnan(aqVals[i])) logFile.print(aqVals[i], 2);
+  }
+  logFile.println();
+  logRecords++;
+
+  uint32_t now = millis();
+  if (now - logSyncedMs >= kLogSyncMs) {
+    logFile.sync();
+    logSyncedMs = now;
+  }
+  if (logFile.size() >= kLogMaxBytes) logRotate();
+}
+
+// strtok collapses repeated delimiters, which would shift every column on a row with
+// blanks, so pick fields out by counting commas.
+static bool csvField(const char *line, int index, char *out, size_t cap) {
+  const char *p = line;
+  for (int f = 0; f < index; f++) {
+    p = strchr(p, ',');
+    if (!p) return false;
+    p++;
+  }
+  const char *e = strchr(p, ',');
+  size_t len = e ? (size_t)(e - p) : strlen(p);
+  if (len >= cap) len = cap - 1;
+  memcpy(out, p, len);
+  out[len] = '\0';
+  return true;
+}
+
+static void logDump() {
+  if (!logReady) {
+    Serial.println("No log.");
+    return;
+  }
+  logFile.sync();
+  File f = fatfs.open(kLogPath, FILE_READ);
+  if (!f) {
+    Serial.println("Could not reopen the log.");
+    return;
+  }
+  while (f.available()) Serial.write(f.read());
+  f.close();
+}
+
+// Syncs are spaced out to spare the directory and FAT sectors, which leaves a window
+// where the newest records are still buffered. Flush by hand before pulling the plug.
+static void logFlush() {
+  if (!logReady) {
+    Serial.println("No log.");
+    return;
+  }
+  logFile.sync();
+  logSyncedMs = millis();
+  Serial.print("synced, ");
+  Serial.print(logFile.size());
+  Serial.println(" bytes");
+}
+
+static void logStats() {
+  Serial.print("log: ");
+  if (!logReady) {
+    Serial.println("off");
+    return;
+  }
+  Serial.print(logFile.size());
+  Serial.print(" bytes, ");
+  Serial.print(logRecords);
+  Serial.print(" records this run, flash ");
+  Serial.print(qspi.size() / 1024);
+  Serial.println(" KB");
+}
+
+static void pollSerialCommand() {
+  static char cmd[16];
+  static uint8_t n = 0;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\r') continue;
+    if (c != '\n') {
+      if (n < sizeof(cmd) - 1) cmd[n++] = c;
+      continue;
+    }
+    cmd[n] = '\0';
+    n = 0;
+    if (strcmp(cmd, "dump") == 0) logDump();
+    else if (strcmp(cmd, "stats") == 0) logStats();
+    else if (strcmp(cmd, "sync") == 0) logFlush();
+    else if (strcmp(cmd, "screen") == 0) screenStats();
+    else if (cmd[0]) Serial.println("Commands: dump, stats, sync, screen");
   }
 }
 
@@ -243,6 +441,7 @@ static void applyTelemetry(NodeRow *row, const meshtastic_Telemetry &telemetry) 
     row->pressure = m.has_barometric_pressure ? m.barometric_pressure : NAN;
     row->iaq = m.has_iaq ? (float)m.iaq : NAN;
     row->envTime = nowEpoch();
+    logAppend(*row, true);
     break;
   }
   case meshtastic_Telemetry_air_quality_metrics_tag: {
@@ -259,6 +458,7 @@ static void applyTelemetry(NodeRow *row, const meshtastic_Telemetry &telemetry) 
     row->voc = m.has_pm_voc_idx ? m.pm_voc_idx : NAN;
     row->hcho = m.has_form_formaldehyde ? m.form_formaldehyde : NAN;
     row->aqTime = nowEpoch();
+    logAppend(*row, false);
     break;
   }
   case meshtastic_Telemetry_local_stats_tag:
@@ -329,6 +529,7 @@ static const uint16_t kBad = tft.color565(0xFF, 0x45, 0x3A);
 
 enum Page { PageRadio, PageNodes, PageEnvironment, PageAirQuality, PageCount };
 static Page page = PageRadio;
+static bool envStationView = true; // Environment button toggles this while on that page
 static int scroll = 0;
 
 static uint16_t nodeColor(uint32_t num) {
@@ -367,19 +568,28 @@ static uint16_t batteryColor(int battery) {
 
 // The node a station view would show: ours if it reports environment metrics, otherwise the
 // single node that does. More than one and a table serves better than a station.
+static int envRichness(const NodeRow &r) {
+  return (!isnan(r.temperature)) + (!isnan(r.humidity)) + (!isnan(r.pressure)) + (!isnan(r.iaq));
+}
+
 static NodeRow *stationNode() {
   NodeRow *mine = findNode(my_node_num);
   if (mine && mine->hasEnv)
     return mine;
-  NodeRow *only = nullptr;
-  int found = 0;
+  // Whichever node says the most: a BME680 reporting pressure and an index is a better
+  // station than an SHTXX reporting two values. Ties go to the more recent reading.
+  NodeRow *best = nullptr;
+  int bestScore = -1;
   for (size_t i = 0; i < nodeCount; i++) {
     if (!nodes[i].hasEnv)
       continue;
-    only = &nodes[i];
-    found++;
+    int score = envRichness(nodes[i]);
+    if (score > bestScore || (score == bestScore && best && nodes[i].envTime > best->envTime)) {
+      best = &nodes[i];
+      bestScore = score;
+    }
   }
-  return found == 1 ? only : nullptr;
+  return best;
 }
 
 // Nodes newest first, connected radio on top.
@@ -463,12 +673,18 @@ static void drawFooter() {
 }
 
 static void drawBigReading(int x, int y, int w, int h, const char *label, const String &value, const char *unit,
-                           uint16_t color) {
+                           uint16_t color, const String &note = String(), const uint8_t *icon = nullptr) {
   body.fillRoundRect(x, y, w, h, 8, kPanel);
+  if (icon) body.drawBitmap(x + w - 44, y + h - 38, icon, 32, 32, kGreen);
   body.setTextDatum(TL_DATUM);
   body.setTextFont(2);
   body.setTextColor(kDim, kPanel);
   body.drawString(label, x + 10, y + 5);
+  if (note.length()) {
+    body.setTextDatum(TR_DATUM);
+    body.drawString(note, x + w - 10, y + 5);
+    body.setTextDatum(TL_DATUM);
+  }
   body.setTextFont(6);
   body.setTextColor(color, kPanel);
   body.drawString(value, x + 10, y + 14);
@@ -479,13 +695,17 @@ static void drawBigReading(int x, int y, int w, int h, const char *label, const 
   }
 }
 
-static void drawTile(int x, int y, int w, int h, const char *label, const String &value, uint16_t color) {
+static void drawTile(int x, int y, int w, int h, const char *label, const String &value, uint16_t color,
+                     const uint8_t *icon = nullptr, int iconSize = 24) {
   body.fillRoundRect(x, y, w, h, 8, kPanel);
+  if (icon) body.drawBitmap(x + w - iconSize - 8, y + 8, icon, iconSize, iconSize, color);
   body.setTextDatum(TL_DATUM);
   body.setTextFont(2);
   body.setTextColor(kDim, kPanel);
   body.drawString(label, x + 10, y + 6);
   body.setTextFont(4);
+  // A narrow tile can't hold a long value beside its icon; drop a size rather than clip.
+  if (body.textWidth(value) > w - 20 - (icon ? iconSize + 8 : 0)) body.setTextFont(2);
   body.setTextColor(color, kPanel);
   body.drawString(value, x + 10, y + h - 30);
 }
@@ -594,33 +814,176 @@ static void drawNodesPage() {
   }
 }
 
+// One temperature history, for whichever node the station view is showing. Per-node would
+// be 120 rings to draw one of them. Reset when the featured node changes.
+static constexpr uint8_t kHistLen = 64;
+static int16_t histTemp[kHistLen]; // tenths of a degree C
+static uint8_t histCount = 0;
+static uint32_t histNode = 0;
+static uint32_t histLastTime = 0;
+
+static void histAdd(int16_t v) {
+  if (histCount < kHistLen) {
+    histTemp[histCount++] = v;
+  } else {
+    memmove(histTemp, histTemp + 1, (kHistLen - 1) * sizeof(int16_t));
+    histTemp[kHistLen - 1] = v;
+  }
+}
+
+// Rebuild one node's trend from the tail of the log, so a reboot or a reflash doesn't
+// start the sparkline from nothing. Scanning forward from a fixed offset is simpler than
+// walking back line by line, and the tail holds far more than kHistLen samples.
+static void histLoad(uint32_t node) {
+  histCount = 0;
+  histLastTime = 0;
+  if (!logReady) return;
+  logFile.sync();
+  File f = fatfs.open(kLogPath, FILE_READ);
+  if (!f) return;
+  uint32_t size = f.size();
+  uint32_t from = size > kHistScanBytes ? size - kHistScanBytes : 0;
+  f.seek(from);
+  bool partial = from > 0;  // seeking lands mid-line unless we started at the top
+  char line[192];
+  size_t n = 0;
+  char field[24];
+  while (f.available()) {
+    int c = f.read();
+    if (c != '\n') {
+      if (n < sizeof(line) - 1) line[n++] = (char)c;
+      continue;
+    }
+    line[n] = '\0';
+    n = 0;
+    if (partial) {
+      partial = false;
+      continue;
+    }
+    if (!csvField(line, 1, field, sizeof(field))) continue;
+    if (strtoul(field, nullptr, 10) != node) continue;
+    if (!csvField(line, 3, field, sizeof(field)) || field[0] == '\0') continue;
+    histAdd((int16_t)lroundf(atof(field) * 10.0f));
+    if (csvField(line, 0, field, sizeof(field))) histLastTime = strtoul(field, nullptr, 10);
+  }
+  f.close();
+}
+
+static void histPush(const NodeRow &row) {
+  if (row.num != histNode) {
+    histNode = row.num;
+    histLoad(row.num);
+  }
+  // drawStationView runs every refresh; only a new reading is a new sample.
+  if (isnan(row.temperature) || row.envTime == histLastTime)
+    return;
+  histLastTime = row.envTime;
+  histAdd((int16_t)lroundf(row.temperature * 10.0f));
+}
+
+static void drawSparkline(int x, int y, int w, int h) {
+  body.fillRoundRect(x, y, w, h, 6, kPanel);
+  body.setTextFont(2);
+  body.setTextColor(kDim, kPanel);
+  if (histCount < 2) {
+    body.setTextDatum(ML_DATUM);
+    body.drawString("Temperature trend builds as readings arrive", x + 8, y + h / 2);
+    return;
+  }
+  int16_t lo = histTemp[0], hi = histTemp[0];
+  for (uint8_t i = 1; i < histCount; i++) {
+    if (histTemp[i] < lo) lo = histTemp[i];
+    if (histTemp[i] > hi) hi = histTemp[i];
+  }
+  int16_t span = hi - lo;
+  if (span < 2) span = 2; // a flat trace sits mid-height rather than on an edge
+
+  const int padX = 6, padY = 5;
+  const int plotX = x + padX, plotW = w - padX * 2 - 34;
+  const int plotY = y + padY, plotH = h - padY * 2;
+  int prevX = plotX, prevY = 0;
+  for (uint8_t i = 0; i < histCount; i++) {
+    int px = plotX + (histCount == 1 ? 0 : (int32_t)i * (plotW - 1) / (histCount - 1));
+    int py = plotY + plotH - 1 - (int32_t)(histTemp[i] - lo) * (plotH - 1) / span;
+    if (i)
+      body.drawLine(prevX, prevY, px, py, kGreen);
+    prevX = px;
+    prevY = py;
+  }
+  // Range, so the trace has a scale rather than being pure shape.
+  float loD = kFahrenheit ? lo / 10.0f * 9 / 5 + 32 : lo / 10.0f;
+  float hiD = kFahrenheit ? hi / 10.0f * 9 / 5 + 32 : hi / 10.0f;
+  body.setTextDatum(TR_DATUM);
+  body.drawString(String(hiD, 1), x + w - 6, y + 2);
+  body.setTextDatum(BR_DATUM);
+  body.drawString(String(loD, 1), x + w - 6, y + h - 2);
+}
+
+// Magnus-Tetens with the Sonntag 1990 coefficients, within about 0.4 C over -45..60 C.
+// No Meshtastic sensor reports dew point, so it is derived from what they do report.
+static float dewPointC(float tempC, float rh) {
+  if (isnan(tempC) || isnan(rh) || rh <= 0.0f || rh > 100.0f) return NAN;
+  const float b = 17.62f, c = 243.12f;
+  float g = logf(rh / 100.0f) + (b * tempC) / (c + tempC);
+  return (c * g) / (b - g);
+}
+
+// A barometer dial reading, not a forecast: the pressure bands a mechanical barometer
+// prints as Fair / Change / Rain, with rain becoming snow below freezing.
+static const uint8_t *conditionIcon(const NodeRow &row) {
+  const bool freezing = !isnan(row.temperature) && row.temperature <= 0.0f;
+  if (isnan(row.pressure)) return freezing ? kIconSnowflake32 : kIconThermometer32;
+  if (row.pressure >= 1023.0f) return kIconSun32;
+  if (row.pressure >= 1013.0f) return kIconCloudSun32;
+  if (row.pressure >= 1000.0f) return kIconCloud32;
+  if (row.pressure >= 990.0f) return freezing ? kIconSnow32 : kIconRain32;
+  return kIconStorm32;
+}
+
 static void drawStationView(const NodeRow &row) {
+  histPush(row);
   const int gap = 6, half = (kWidth - gap * 3) / 2;
   const int x1 = gap, x2 = gap * 2 + half;
 
+  // Which node and how fresh goes beside the heading. On its own line it cost a whole row
+  // and, at kBodyHeight - 16, drew straight through the sparkline.
   float temp = kFahrenheit && !isnan(row.temperature) ? row.temperature * 9 / 5 + 32 : row.temperature;
-  drawBigReading(x1, 2, kWidth - gap * 2, 64, "Temperature", fmt(temp, 1, ""), kFahrenheit ? "F" : "C", TFT_WHITE);
+  drawBigReading(x1, 2, kWidth - gap * 2, 64, "Temperature", fmt(temp, 1, ""), kFahrenheit ? "F" : "C", TFT_WHITE,
+                 String(row.shortName) + "  " + age(row.envTime), conditionIcon(row));
 
-  drawTile(x1, 70, half, 46, "Humidity", fmt(row.humidity, 0, "%"), TFT_WHITE);
-  drawTile(x2, 70, half, 46, "Pressure", fmt(row.pressure, 0, " hPa"), TFT_WHITE);
+  // Three across: dew point is derived rather than measured, but it is the one that says
+  // how the air actually feels, so it earns a tile of its own.
+  const int third = (kWidth - gap * 4) / 3;
+  const int t1 = gap, t2 = gap * 2 + third, t3 = gap * 3 + third * 2;
+  drawTile(t1, 70, third, 40, "Humidity", fmt(row.humidity, 0, "%"), TFT_WHITE, kIconHumidity16, 16);
+  if (!isnan(row.humidity)) {
+    // A bar along the bottom of the tile: the number is the reading, this is the feel of it.
+    int barW = (int)((third - 20) * constrain(row.humidity, 0.0f, 100.0f) / 100.0f);
+    body.fillRect(t1 + 10, 70 + 40 - 6, third - 20, 3, TFT_BLACK);
+    body.fillRect(t1 + 10, 70 + 40 - 6, barW, 3, kGreen);
+  }
+  float dew = dewPointC(row.temperature, row.humidity);
+  if (kFahrenheit && !isnan(dew)) dew = dew * 9 / 5 + 32;
+  drawTile(t2, 70, third, 40, "Dew point", fmt(dew, 0, kFahrenheit ? "F" : "C"), TFT_WHITE,
+           kIconDroplet16, 16);
+  drawTile(t3, 70, third, 40, "Pressure hPa", fmt(row.pressure, 0, ""), TFT_WHITE, kIconGauge16, 16);
 
-  int footerY = 120;
+  int sparkY = 114, sparkH = 74;
   if (!isnan(row.iaq) || !isnan(row.voc)) {
     // IAQ is 0-clean; the VOC Index is relative to that node's own baseline, where 100 is
     // normal. Different scales, so they get their own tiles rather than one shared label.
-    drawTile(x1, 120, half, 46, "IAQ", fmt(row.iaq, 0, ""), isnan(row.iaq) || row.iaq <= 150 ? TFT_WHITE : kWarn);
-    drawTile(x2, 120, half, 46, "VOC Index", fmt(row.voc, 0, ""), isnan(row.voc) || row.voc <= 150 ? TFT_WHITE : kWarn);
-    footerY = 170;
+    drawTile(x1, 114, half, 40, "IAQ", fmt(row.iaq, 0, ""), isnan(row.iaq) || row.iaq <= 150 ? TFT_WHITE : kWarn,
+             kIconHaze24);
+    drawTile(x2, 114, half, 40, "VOC Index", fmt(row.voc, 0, ""), isnan(row.voc) || row.voc <= 150 ? TFT_WHITE : kWarn,
+             kIconHaze24);
+    sparkY = 158;
+    sparkH = 30;
   }
-
-  body.setTextFont(2);
-  body.setTextDatum(TL_DATUM);
-  body.setTextColor(kDim, TFT_BLACK);
-  body.drawString(String(row.longName) + "  " + age(row.envTime), x1 + 4, footerY);
+  drawSparkline(x1, sparkY, kWidth - gap * 2, sparkH);
 }
 
 static void drawEnvironmentPage() {
-  if (const NodeRow *station = stationNode()) {
+  if (const NodeRow *station = envStationView ? stationNode() : nullptr) {
     drawStationView(*station);
     return;
   }
@@ -681,7 +1044,29 @@ static void drawAirQualityPage() {
   }
 }
 
+static void screenStats() {
+  Serial.print("sprite ");
+  Serial.print(spriteOk ? "ok" : "FAILED");
+  Serial.print(", free RAM ");
+  Serial.print(freeRam());
+  Serial.print(", draws ");
+  Serial.print(drawCount);
+  Serial.print(", page ");
+  Serial.print((int)page);
+  Serial.print(", nodes ");
+  Serial.print(nodeCount);
+  Serial.print(", mynode ");
+  Serial.print(my_node_num);
+  Serial.print(", nodeReport ");
+  Serial.print(haveNodeReport ? "yes" : "no");
+  Serial.print(", lastRadioMs ");
+  Serial.print(lastRadioActivity);
+  Serial.print(", clock ");
+  Serial.println(nowEpoch());
+}
+
 static void drawAll() {
+  drawCount++;
   drawHeader();
   body.fillSprite(TFT_BLACK);
   switch (page) {
@@ -722,7 +1107,13 @@ static void onPress(uint8_t pin) {
   case WIO_5S_DOWN: scroll += kVisibleRows / 2; dirty = true; break;  // clamped when drawn
   case WIO_KEY_C: setPage(PageRadio); break;
   case WIO_KEY_B: setPage(PageNodes); break;
-  case WIO_KEY_A: setPage(PageEnvironment); break;
+  // Already there: toggle the station view rather than re-selecting the same page.
+  case WIO_KEY_A:
+    if (page == PageEnvironment)
+      envStationView = !envStationView;
+    else
+      setPage(PageEnvironment);
+    break;
   }
 }
 
@@ -748,7 +1139,11 @@ void setup() {
   tft.setRotation(3);
   tft.fillScreen(TFT_BLACK);
   body.setColorDepth(8);
-  body.createSprite(kWidth, kBodyHeight);
+  // A failed sprite allocation makes every body.* call a silent no-op, which would show a
+  // blank page under a working header and no error anywhere. Check it and say so.
+  spriteOk = body.createSprite(kWidth, kBodyHeight) != nullptr;
+  logBegin();
+  screenStats();
   drawSplash();
   delay(2500);
   tft.fillScreen(TFT_BLACK);
@@ -764,6 +1159,7 @@ void loop() {
   uint32_t now = millis();
   mt_loop(now);
   pollButtons();
+  pollSerialCommand();
   // A report can finish inside mt_loop and set lastReportDone past the time read above.
   now = millis();
 
