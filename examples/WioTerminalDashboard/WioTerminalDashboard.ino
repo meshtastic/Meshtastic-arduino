@@ -392,7 +392,8 @@ static void drawHeader() {
   tft.setTextFont(4);
   tft.setTextDatum(ML_DATUM);
   tft.setTextColor(kGreen, kPanel);
-  const char *titles[] = {"Radio", "Nodes", "Environment"};
+  static const char *const titles[] = {"Radio", "Nodes", "Environment", "Air Quality"};
+  static_assert(sizeof(titles) / sizeof(titles[0]) == PageCount, "every Page needs a title");
   tft.drawString(titles[page], 8, kHeaderHeight / 2 + 1);
 
   // Status on the right: a dot plus a word.
