@@ -1,16 +1,22 @@
 /*
     Meshtastic Wio Terminal dashboard
 
-    Shows a Meshtastic radio's telemetry on a Seeed Wio Terminal's screen, on three
+    Shows a Meshtastic radio's telemetry on a Seeed Wio Terminal's screen, on four
     pages:
       Radio        the connected radio's battery, voltage, channel use, airtime,
                    online node count and packet counts
       Nodes        every node with its battery, channel use, airtime and when it
                    was last heard, newest first
       Environment  temperature, humidity and pressure from nodes with sensors
+      Air quality  PM2.5, PM10 and CO2 from nodes with air quality sensors
+
+    Air quality is shown as the concentrations the node reported, not as an AQI:
+    that index is defined on a 24 hour average, and even its realtime form wants
+    twelve hourly values, which is far more history than arrives over the mesh.
 
     The 5-way switch changes page (left/right) and scrolls (up/down). The three top
     buttons jump to a page: left is Radio, middle is Nodes, right is Environment.
+    Air quality is reached with the 5-way switch.
 
     Wiring, from the Wio's 40-pin header to the radio:
       pin 8  (TX)   to the radio's serial module RX pin
@@ -71,6 +77,11 @@ struct NodeRow {
   float humidity;
   float pressure;       // hPa
   uint32_t envTime;     // epoch seconds of the last environment reading
+  bool hasAq;
+  float pm25;           // ug/m3, NAN = not reported
+  float pm100;          // ug/m3 (PM10; the proto calls it pm100_standard)
+  float co2;            // ppm
+  uint32_t aqTime;      // epoch seconds of the last air quality reading
 };
 
 struct LocalStats {
@@ -148,6 +159,7 @@ static NodeRow *upsertNode(uint32_t num) {
   row.battery = -1;
   row.voltage = row.chUtil = row.airUtil = NAN;
   row.temperature = row.humidity = row.pressure = NAN;
+  row.pm25 = row.pm100 = row.co2 = NAN;
   defaultNames(row);
   return &row;
 }
@@ -223,6 +235,16 @@ static void applyTelemetry(NodeRow *row, const meshtastic_Telemetry &telemetry) 
     row->envTime = nowEpoch();
     break;
   }
+  case meshtastic_Telemetry_air_quality_metrics_tag: {
+    const meshtastic_AirQualityMetrics &m = telemetry.variant.air_quality_metrics;
+    if (!(m.has_pm25_standard || m.has_pm100_standard || m.has_co2)) break;
+    row->hasAq = true;
+    row->pm25 = m.has_pm25_standard ? (float)m.pm25_standard : NAN;
+    row->pm100 = m.has_pm100_standard ? (float)m.pm100_standard : NAN;
+    row->co2 = m.has_co2 ? (float)m.co2 : NAN;
+    row->aqTime = nowEpoch();
+    break;
+  }
   case meshtastic_Telemetry_local_stats_tag:
     if (row->num != my_node_num) break;
     {
@@ -289,7 +311,7 @@ static const uint16_t kPanel = tft.color565(0x1C, 0x1C, 0x1E);
 static const uint16_t kWarn = tft.color565(0xFF, 0xB0, 0x20);
 static const uint16_t kBad = tft.color565(0xFF, 0x45, 0x3A);
 
-enum Page { PageRadio, PageNodes, PageEnvironment, PageCount };
+enum Page { PageRadio, PageNodes, PageEnvironment, PageAirQuality, PageCount };
 static Page page = PageRadio;
 static int scroll = 0;
 
@@ -327,11 +349,14 @@ static uint16_t batteryColor(int battery) {
   return TFT_WHITE;
 }
 
+enum RowFilter { FilterAll, FilterEnv, FilterAq };
+
 // Nodes newest first, connected radio on top.
-static void sortedIndexes(size_t *out, size_t &count, bool envOnly) {
+static void sortedIndexes(size_t *out, size_t &count, RowFilter filter) {
   count = 0;
   for (size_t i = 0; i < nodeCount; i++) {
-    if (envOnly && !nodes[i].hasEnv) continue;
+    if (filter == FilterEnv && !nodes[i].hasEnv) continue;
+    if (filter == FilterAq && !nodes[i].hasAq) continue;
     out[count++] = i;
   }
   for (size_t i = 1; i < count; i++) {
@@ -399,7 +424,7 @@ static void drawFooter() {
   tft.fillRect(0, y, kWidth, kFooterHeight, TFT_BLACK);
   drawBitmap(6, y + (kFooterHeight - kPoweredBadgeHeight) / 2, kPoweredBadgeWidth, kPoweredBadgeHeight, kPoweredBadge);
   for (int i = 0; i < PageCount; i++) {
-    int x = kWidth / 2 + (i - 1) * 16;
+    int x = kWidth / 2 + (2 * i - (PageCount - 1)) * 8;
     if (i == page) tft.fillCircle(x, y + kFooterHeight / 2, 4, kGreen);
     else tft.drawCircle(x, y + kFooterHeight / 2, 4, kDim);
   }
@@ -496,7 +521,7 @@ static void clampScroll(size_t count) {
 static void drawNodesPage() {
   static size_t order[kMaxNodes];
   size_t count;
-  sortedIndexes(order, count, false);
+  sortedIndexes(order, count, FilterAll);
   if (count == 0) {
     drawEmpty("No nodes yet", "They appear once the radio sends its node list");
     return;
@@ -523,7 +548,7 @@ static void drawNodesPage() {
 static void drawEnvironmentPage() {
   static size_t order[kMaxNodes];
   size_t count;
-  sortedIndexes(order, count, true);
+  sortedIndexes(order, count, FilterEnv);
   if (count == 0) {
     drawEmpty("No environment readings yet", "Nodes with sensors send them every 30 min");
     return;
@@ -547,6 +572,35 @@ static void drawEnvironmentPage() {
   }
 }
 
+// Raw concentrations, deliberately not an AQI. The EPA index is defined on a 24 hour average
+// and its realtime form (NowCast) wants 12 hourly values; a node's readings arrive here every
+// 30 minutes at best, so anything labelled AQI would be a number the standard does not support.
+static void drawAirQualityPage() {
+  static size_t order[kMaxNodes];
+  size_t count;
+  sortedIndexes(order, count, FilterAq);
+  if (count == 0) {
+    drawEmpty("No air quality readings yet", "Nodes with PM or CO2 sensors send them every 30 min");
+    return;
+  }
+  clampScroll(count);
+  const char *labels[] = {"Node", "PM2.5", "PM10", "CO2", "Age"};
+  const int xs[] = {8, 140, 210, 278, 312};
+  drawColumnHeader(labels, xs, 5);
+  for (int i = 0; i < kVisibleRows && scroll + i < (int)count; i++) {
+    const NodeRow &row = nodes[order[scroll + i]];
+    int y = kRowHeight * (i + 1);
+    drawNameCell(row, y);
+    body.setTextDatum(TR_DATUM);
+    body.setTextColor(TFT_WHITE, TFT_BLACK);
+    body.drawString(fmt(row.pm25, 0, ""), xs[1], y + 3);
+    body.drawString(fmt(row.pm100, 0, ""), xs[2], y + 3);
+    body.drawString(fmt(row.co2, 0, ""), xs[3], y + 3);
+    body.setTextColor(kDim, TFT_BLACK);
+    body.drawString(age(row.aqTime), xs[4], y + 3);
+  }
+}
+
 static void drawAll() {
   drawHeader();
   body.fillSprite(TFT_BLACK);
@@ -554,6 +608,7 @@ static void drawAll() {
   case PageRadio: drawRadioPage(); break;
   case PageNodes: drawNodesPage(); break;
   case PageEnvironment: drawEnvironmentPage(); break;
+  case PageAirQuality: drawAirQualityPage(); break;
   default: break;
   }
   body.pushSprite(0, kHeaderHeight);
