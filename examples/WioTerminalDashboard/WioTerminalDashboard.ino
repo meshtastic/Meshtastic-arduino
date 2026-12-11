@@ -62,6 +62,7 @@
 #include <meshtastic/telemetry.pb.h>
 #include "powered_logo.h"
 #include "weather_icons.h"
+#include "aqi.h"
 #include <SdFat.h>
 #include <Adafruit_SPIFlash.h>
 
@@ -81,6 +82,9 @@ static constexpr size_t kMaxNodes = 120;
 static constexpr uint32_t kLogSyncMs = 5UL * 60 * 1000;
 static constexpr uint32_t kLogMaxBytes = 3UL * 1024 * 1024;  // of the 4 MB chip
 static constexpr uint32_t kHistScanBytes = 64UL * 1024;      // tail read to rebuild the trend
+// The NowCast wants 12 hours. At a couple of minutes per reading from a handful of nodes that
+// is a few thousand lines, so its rebuild reads a longer tail than the sparkline's.
+static constexpr uint32_t kAqiScanBytes = 256UL * 1024;
 static const char kLogPath[] = "/telemetry.csv";
 static const char kLogPrevPath[] = "/telemetry.1.csv";
 static const char kLogHeader[] = "epoch,node,name,tempC,rh,hpa,iaq,voc,pm25,pm10,co2,hcho";
@@ -131,6 +135,11 @@ struct LocalStats {
 static NodeRow nodes[kMaxNodes];
 static size_t nodeCount = 0;
 static LocalStats localStats;
+
+// Hourly PM history per reporting node, rebuilt from the log at boot. Both pollutants, because
+// the AQI is the worst sub-index and a dust event shows up in PM10 long before PM2.5.
+static aqi::NowCastSet pm25History;
+static aqi::NowCastSet pm10History;
 
 // The Wio has no clock. Track the radio's time from the epoch values it sends and
 // count forward with millis() in between.
@@ -272,6 +281,82 @@ static bool csvField(const char *line, int index, char *out, size_t cap) {
   return true;
 }
 
+// Refill the NowCast from the log, so an AQI is on screen at boot instead of two hours later.
+// This is the whole reason the log is worth keeping: the radio can only tell us the present.
+static void aqiLoad() {
+  if (!logReady) return;
+  logFile.sync();
+  File f = fatfs.open(kLogPath, FILE_READ);
+  if (!f) return;
+  uint32_t size = f.size();
+  uint32_t from = size > kAqiScanBytes ? size - kAqiScanBytes : 0;
+  f.seek(from);
+  bool partial = from > 0;  // seeking lands mid-line unless we started at the top
+  char line[192];
+  size_t n = 0;
+  char field[24];
+  uint32_t loaded = 0;
+  while (f.available()) {
+    int c = f.read();
+    if (c != '\n') {
+      if (n < sizeof(line) - 1) line[n++] = (char)c;
+      continue;
+    }
+    line[n] = '\0';
+    n = 0;
+    if (partial) {
+      partial = false;
+      continue;
+    }
+    const bool has25 = csvField(line, 8, field, sizeof(field)) && field[0];
+    const float pm25 = has25 ? atof(field) : NAN;
+    const bool has10 = csvField(line, 9, field, sizeof(field)) && field[0];
+    const float pm10 = has10 ? atof(field) : NAN;
+    if (!has25 && !has10) continue;
+    if (!csvField(line, 1, field, sizeof(field))) continue;
+    const uint32_t node = strtoul(field, nullptr, 10);
+    if (!csvField(line, 0, field, sizeof(field))) continue;
+    const uint32_t epoch = strtoul(field, nullptr, 10);
+    if (has25) pm25History.add(node, epoch, pm25);
+    if (has10) pm10History.add(node, epoch, pm10);
+    loaded++;
+  }
+  f.close();
+  Serial.print("aqi: ");
+  Serial.print(loaded);
+  Serial.println(" readings restored from the log");
+}
+
+static void aqiStats() {
+  uint32_t now = nowEpoch();
+  Serial.print("aqi: clock ");
+  Serial.println(now ? "ok" : "not set yet");
+  for (uint8_t i = 0; i < aqi::NowCastSet::kNodes; i++) {
+    uint32_t node;
+    if (!pm25History.nodeAt(i, node)) continue;
+    const float c25 = pm25History.concentration(node, now);
+    const float c10 = pm10History.concentration(node, now);
+    Serial.print("  ");
+    Serial.print(node, HEX);
+    Serial.print(": ");
+    Serial.print(pm25History.hoursHeld(node));
+    Serial.print("/12 hours, ");
+    const int16_t index = aqi::worst(aqi::fromPm25(c25), aqi::fromPm100(c10));
+    if (index == aqi::kUnavailable) {
+      Serial.println("not enough recent history");
+    } else {
+      Serial.print("PM2.5 ");
+      Serial.print(c25, 1);
+      Serial.print(", PM10 ");
+      Serial.print(c10, 1);
+      Serial.print(" -> AQI ");
+      Serial.print(index);
+      Serial.print(" ");
+      Serial.println(aqi::bandLabel(aqi::band(index)));
+    }
+  }
+}
+
 static void logDump() {
   if (!logReady) {
     Serial.println("No log.");
@@ -331,7 +416,8 @@ static void pollSerialCommand() {
     else if (strcmp(cmd, "stats") == 0) logStats();
     else if (strcmp(cmd, "sync") == 0) logFlush();
     else if (strcmp(cmd, "screen") == 0) screenStats();
-    else if (cmd[0]) Serial.println("Commands: dump, stats, sync, screen");
+    else if (strcmp(cmd, "aqi") == 0) aqiStats();
+    else if (cmd[0]) Serial.println("Commands: dump, stats, sync, screen, aqi");
   }
 }
 
@@ -458,6 +544,8 @@ static void applyTelemetry(NodeRow *row, const meshtastic_Telemetry &telemetry) 
     row->voc = m.has_pm_voc_idx ? m.pm_voc_idx : NAN;
     row->hcho = m.has_form_formaldehyde ? m.form_formaldehyde : NAN;
     row->aqTime = nowEpoch();
+    if (!isnan(row->pm25)) pm25History.add(row->num, row->aqTime, row->pm25);
+    if (!isnan(row->pm100)) pm10History.add(row->num, row->aqTime, row->pm100);
     logAppend(*row, false);
     break;
   }
@@ -530,6 +618,7 @@ static const uint16_t kBad = tft.color565(0xFF, 0x45, 0x3A);
 enum Page { PageRadio, PageNodes, PageEnvironment, PageAirQuality, PageCount };
 static Page page = PageRadio;
 static bool envStationView = true; // Environment button toggles this while on that page
+static bool aqStationView = true;  // 5-way press toggles either page's detail view
 static int scroll = 0;
 
 static uint16_t nodeColor(uint32_t num) {
@@ -1013,9 +1102,79 @@ static void drawEnvironmentPage() {
   }
 }
 
-// Raw concentrations, deliberately not an AQI. The EPA index is defined on a 24 hour average
-// and its realtime form (NowCast) wants 12 hourly values; a node's readings arrive here every
-// 30 minutes at best, so anything labelled AQI would be a number the standard does not support.
+// The EPA index is defined on a 24 hour average, so this is its realtime form: a NowCast over
+// the last 12 hourly means, taken as the worse of the PM2.5 and PM10 sub-indices. Nodes that
+// report too rarely to fill that window simply get no index, which the gate decides for us.
+static int16_t aqiFor(const NodeRow &row) {
+  const uint32_t now = nowEpoch();
+  if (now == 0) return aqi::kUnavailable;
+  return aqi::worst(aqi::fromPm25(pm25History.concentration(row.num, now)),
+                    aqi::fromPm100(pm10History.concentration(row.num, now)));
+}
+
+static uint16_t aqiColor(int16_t index) {
+  if (index == aqi::kUnavailable) return kDim;
+  switch (aqi::band(index)) {
+  case aqi::Good: return kGreen;
+  case aqi::Moderate: return TFT_WHITE;
+  case aqi::UnhealthySensitive: return kWarn;
+  default: return kBad;
+  }
+}
+
+// Prefer a node we can actually index; otherwise the one reporting the most.
+static NodeRow *aqStationNode() {
+  NodeRow *best = nullptr;
+  int bestScore = -1;
+  for (size_t i = 0; i < nodeCount; i++) {
+    NodeRow &r = nodes[i];
+    if (!r.hasAq) continue;
+    int score = (aqiFor(r) != aqi::kUnavailable) * 8 + (!isnan(r.pm25)) + (!isnan(r.pm100)) +
+                (!isnan(r.co2)) + (!isnan(r.voc)) + (!isnan(r.hcho));
+    if (score > bestScore || (score == bestScore && best && r.aqTime > best->aqTime)) {
+      bestScore = score;
+      best = &r;
+    }
+  }
+  return best;
+}
+
+static void drawAqStationView(const NodeRow &row) {
+  const int gap = 6;
+  const int16_t index = aqiFor(row);
+  const uint32_t now = nowEpoch();
+  const float nowcast = pm25History.concentration(row.num, now);
+
+  String value = index == aqi::kUnavailable ? String("--") : String(index);
+  String note = String(row.shortName) + "  " + age(row.aqTime);
+  drawBigReading(gap, 2, kWidth - gap * 2, 64, "Air Quality Index", value,
+                 index == aqi::kUnavailable ? "" : aqi::bandLabelShort(aqi::band(index)), aqiColor(index), note,
+                 kIconHaze32);
+
+  // The raw reading is the present; the NowCast is what the index is actually computed on, so
+  // show both rather than leaving the reader to wonder why they differ.
+  const int third = (kWidth - gap * 4) / 3;
+  const int t1 = gap, t2 = gap * 2 + third, t3 = gap * 3 + third * 2;
+  drawTile(t1, 70, third, 40, "PM2.5 now", fmt(row.pm25, 0, ""), TFT_WHITE, kIconHaze16, 16);
+  drawTile(t2, 70, third, 40, "PM10 now", fmt(row.pm100, 0, ""), TFT_WHITE, kIconWind16, 16);
+  drawTile(t3, 70, third, 40, "PM2.5 12h", fmt(nowcast, 1, ""), aqiColor(index), kIconGauge16, 16);
+
+  drawTile(t1, 114, third, 40, "CO2 ppm", fmt(row.co2, 0, ""), TFT_WHITE);
+  drawTile(t2, 114, third, 40, "VOC Index", fmt(row.voc, 0, ""), isnan(row.voc) || row.voc <= 150 ? TFT_WHITE : kWarn);
+  drawTile(t3, 114, third, 40, "HCHO ppb", fmt(row.hcho, 0, ""), TFT_WHITE);
+
+  body.setTextDatum(TL_DATUM);
+  body.setTextFont(2);
+  body.setTextColor(kDim, TFT_BLACK);
+  if (index == aqi::kUnavailable) {
+    body.drawString(String("NowCast needs 2 of the last 3 hours, holding ") +
+                        max(pm25History.hoursHeld(row.num), pm10History.hoursHeld(row.num)) + "/12",
+                    gap + 4, 160);
+  } else {
+    body.drawString("NowCast over 12 hourly means, EPA 2024 bands", gap + 4, 160);
+  }
+}
+
 static void drawAirQualityPage() {
   static size_t order[kMaxNodes];
   size_t count;
@@ -1024,23 +1183,32 @@ static void drawAirQualityPage() {
     drawEmpty("No air quality readings yet", "Nodes with PM or CO2 sensors send them every 30 min");
     return;
   }
+  if (aqStationView) {
+    if (const NodeRow *station = aqStationNode()) {
+      drawAqStationView(*station);
+      return;
+    }
+  }
   clampScroll(count);
-  const char *labels[] = {"Node", "PM2.5", "PM10", "CO2", "VOC", "HCHO", "Age"};
-  const int xs[] = {8, 112, 156, 200, 244, 288, 318};
-  drawColumnHeader(labels, xs, 7);
+  const char *labels[] = {"Node", "AQI", "PM2.5", "PM10", "CO2", "VOC", "HCHO", "Age"};
+  const int xs[] = {8, 108, 148, 186, 224, 262, 300, 318};
+  drawColumnHeader(labels, xs, 8);
   for (int i = 0; i < kVisibleRows && scroll + i < (int)count; i++) {
     const NodeRow &row = nodes[order[scroll + i]];
     int y = kRowHeight * (i + 1);
     drawNameCell(row, y);
     body.setTextDatum(TR_DATUM);
+    const int16_t index = aqiFor(row);
+    body.setTextColor(aqiColor(index), TFT_BLACK);
+    body.drawString(index == aqi::kUnavailable ? String("-") : String(index), xs[1], y + 3);
     body.setTextColor(TFT_WHITE, TFT_BLACK);
-    body.drawString(fmt(row.pm25, 0, ""), xs[1], y + 3);
-    body.drawString(fmt(row.pm100, 0, ""), xs[2], y + 3);
-    body.drawString(fmt(row.co2, 0, ""), xs[3], y + 3);
-    body.drawString(fmt(row.voc, 0, ""), xs[4], y + 3);
-    body.drawString(fmt(row.hcho, 0, ""), xs[5], y + 3);
+    body.drawString(fmt(row.pm25, 0, ""), xs[2], y + 3);
+    body.drawString(fmt(row.pm100, 0, ""), xs[3], y + 3);
+    body.drawString(fmt(row.co2, 0, ""), xs[4], y + 3);
+    body.drawString(fmt(row.voc, 0, ""), xs[5], y + 3);
+    body.drawString(fmt(row.hcho, 0, ""), xs[6], y + 3);
     body.setTextColor(kDim, TFT_BLACK);
-    body.drawString(age(row.aqTime), xs[6], y + 3);
+    body.drawString(age(row.aqTime), xs[7], y + 3);
   }
 }
 
@@ -1090,7 +1258,7 @@ struct Button {
 
 static Button buttons[] = {
   {WIO_5S_LEFT, false, 0}, {WIO_5S_RIGHT, false, 0}, {WIO_5S_UP, false, 0}, {WIO_5S_DOWN, false, 0},
-  {WIO_KEY_C, false, 0}, {WIO_KEY_B, false, 0}, {WIO_KEY_A, false, 0},
+  {WIO_KEY_C, false, 0}, {WIO_KEY_B, false, 0}, {WIO_KEY_A, false, 0}, {WIO_5S_PRESS, false, 0},
 };
 
 static void setPage(int newPage) {
@@ -1105,6 +1273,12 @@ static void onPress(uint8_t pin) {
   case WIO_5S_RIGHT: setPage(page + 1); break;
   case WIO_5S_UP: scroll = max(0, scroll - kVisibleRows / 2); dirty = true; break;
   case WIO_5S_DOWN: scroll += kVisibleRows / 2; dirty = true; break;  // clamped when drawn
+  // One button for "show me the detail", on whichever page offers one.
+  case WIO_5S_PRESS:
+    if (page == PageEnvironment) envStationView = !envStationView;
+    else if (page == PageAirQuality) aqStationView = !aqStationView;
+    dirty = true;
+    break;
   case WIO_KEY_C: setPage(PageRadio); break;
   case WIO_KEY_B: setPage(PageNodes); break;
   // Already there: toggle the station view rather than re-selecting the same page.
@@ -1143,6 +1317,7 @@ void setup() {
   // blank page under a working header and no error anywhere. Check it and say so.
   spriteOk = body.createSprite(kWidth, kBodyHeight) != nullptr;
   logBegin();
+  aqiLoad();
   screenStats();
   drawSplash();
   delay(2500);
