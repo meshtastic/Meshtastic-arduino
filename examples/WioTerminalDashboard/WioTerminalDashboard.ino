@@ -78,6 +78,7 @@ struct NodeRow {
   float temperature;    // Celsius, NAN = not reported
   float humidity;
   float pressure;       // hPa
+  float iaq;            // BME680 index, 0 clean to 500; NAN = not reported
   uint32_t envTime;     // epoch seconds of the last environment reading
   bool hasAq;
   float pm25;           // ug/m3, NAN = not reported
@@ -166,7 +167,7 @@ static NodeRow *upsertNode(uint32_t num) {
   row.num = num;
   row.battery = -1;
   row.voltage = row.chUtil = row.airUtil = NAN;
-  row.temperature = row.humidity = row.pressure = NAN;
+  row.temperature = row.humidity = row.pressure = row.iaq = NAN;
   row.pm25 = row.pm100 = row.co2 = row.voc = row.hcho = NAN;
   defaultNames(row);
   return &row;
@@ -235,11 +236,12 @@ static void applyTelemetry(NodeRow *row, const meshtastic_Telemetry &telemetry) 
   }
   case meshtastic_Telemetry_environment_metrics_tag: {
     const meshtastic_EnvironmentMetrics &m = telemetry.variant.environment_metrics;
-    if (!(m.has_temperature || m.has_relative_humidity || m.has_barometric_pressure)) break;
+    if (!(m.has_temperature || m.has_relative_humidity || m.has_barometric_pressure || m.has_iaq)) break;
     row->hasEnv = true;
     row->temperature = m.has_temperature ? m.temperature : NAN;
     row->humidity = m.has_relative_humidity ? m.relative_humidity : NAN;
     row->pressure = m.has_barometric_pressure ? m.barometric_pressure : NAN;
+    row->iaq = m.has_iaq ? (float)m.iaq : NAN;
     row->envTime = nowEpoch();
     break;
   }
@@ -363,6 +365,23 @@ static uint16_t batteryColor(int battery) {
   return TFT_WHITE;
 }
 
+// The node a station view would show: ours if it reports environment metrics, otherwise the
+// single node that does. More than one and a table serves better than a station.
+static NodeRow *stationNode() {
+  NodeRow *mine = findNode(my_node_num);
+  if (mine && mine->hasEnv)
+    return mine;
+  NodeRow *only = nullptr;
+  int found = 0;
+  for (size_t i = 0; i < nodeCount; i++) {
+    if (!nodes[i].hasEnv)
+      continue;
+    only = &nodes[i];
+    found++;
+  }
+  return found == 1 ? only : nullptr;
+}
+
 // Nodes newest first, connected radio on top.
 static void sortedIndexes(size_t *out, size_t &count, RowFilter filter) {
   count = 0;
@@ -440,6 +459,23 @@ static void drawFooter() {
     int x = kWidth / 2 + (2 * i - (PageCount - 1)) * 8;
     if (i == page) tft.fillCircle(x, y + kFooterHeight / 2, 4, kGreen);
     else tft.drawCircle(x, y + kFooterHeight / 2, 4, kDim);
+  }
+}
+
+static void drawBigReading(int x, int y, int w, int h, const char *label, const String &value, const char *unit,
+                           uint16_t color) {
+  body.fillRoundRect(x, y, w, h, 8, kPanel);
+  body.setTextDatum(TL_DATUM);
+  body.setTextFont(2);
+  body.setTextColor(kDim, kPanel);
+  body.drawString(label, x + 10, y + 5);
+  body.setTextFont(6);
+  body.setTextColor(color, kPanel);
+  body.drawString(value, x + 10, y + 14);
+  if (unit && *unit) {
+    int vw = body.textWidth(value);
+    body.setTextFont(4);
+    body.drawString(unit, x + 14 + vw, y + h - 32);
   }
 }
 
@@ -558,7 +594,36 @@ static void drawNodesPage() {
   }
 }
 
+static void drawStationView(const NodeRow &row) {
+  const int gap = 6, half = (kWidth - gap * 3) / 2;
+  const int x1 = gap, x2 = gap * 2 + half;
+
+  float temp = kFahrenheit && !isnan(row.temperature) ? row.temperature * 9 / 5 + 32 : row.temperature;
+  drawBigReading(x1, 2, kWidth - gap * 2, 64, "Temperature", fmt(temp, 1, ""), kFahrenheit ? "F" : "C", TFT_WHITE);
+
+  drawTile(x1, 70, half, 46, "Humidity", fmt(row.humidity, 0, "%"), TFT_WHITE);
+  drawTile(x2, 70, half, 46, "Pressure", fmt(row.pressure, 0, " hPa"), TFT_WHITE);
+
+  int footerY = 120;
+  if (!isnan(row.iaq) || !isnan(row.voc)) {
+    // IAQ is 0-clean; the VOC Index is relative to that node's own baseline, where 100 is
+    // normal. Different scales, so they get their own tiles rather than one shared label.
+    drawTile(x1, 120, half, 46, "IAQ", fmt(row.iaq, 0, ""), isnan(row.iaq) || row.iaq <= 150 ? TFT_WHITE : kWarn);
+    drawTile(x2, 120, half, 46, "VOC Index", fmt(row.voc, 0, ""), isnan(row.voc) || row.voc <= 150 ? TFT_WHITE : kWarn);
+    footerY = 170;
+  }
+
+  body.setTextFont(2);
+  body.setTextDatum(TL_DATUM);
+  body.setTextColor(kDim, TFT_BLACK);
+  body.drawString(String(row.longName) + "  " + age(row.envTime), x1 + 4, footerY);
+}
+
 static void drawEnvironmentPage() {
+  if (const NodeRow *station = stationNode()) {
+    drawStationView(*station);
+    return;
+  }
   static size_t order[kMaxNodes];
   size_t count;
   sortedIndexes(order, count, FilterEnv);
