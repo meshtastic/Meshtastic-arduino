@@ -84,6 +84,10 @@ struct NodeRow {
   uint32_t aqTime;      // epoch seconds of the last air quality reading
 };
 
+// Declared up here with the other types: the .ino preprocessor inserts its generated
+// prototypes before the first function, so anything naming this in a signature needs it first.
+enum RowFilter { FilterAll, FilterEnv, FilterAq };
+
 struct LocalStats {
   bool valid = false;
   float chUtil = NAN;
@@ -348,8 +352,6 @@ static uint16_t batteryColor(int battery) {
   if (battery <= 35) return kWarn;
   return TFT_WHITE;
 }
-
-enum RowFilter { FilterAll, FilterEnv, FilterAq };
 
 // Nodes newest first, connected radio on top.
 static void sortedIndexes(size_t *out, size_t &count, RowFilter filter) {
