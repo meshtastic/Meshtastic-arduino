@@ -82,7 +82,10 @@ static constexpr size_t kMaxNodes = 120;
 // each sync rewrites the directory entry and the FAT, so syncs are spaced out: a power cut
 // or a reflash loses at most this much.
 static constexpr uint32_t kLogSyncMs = 5UL * 60 * 1000;
-static constexpr uint32_t kLogMaxBytes = 3UL * 1024 * 1024;  // of the 4 MB chip
+// Rotation keeps the previous file whole while the new one fills, so both generations have
+// to fit the 4 MB chip at once. Any larger and the filesystem fills before rotation can free
+// anything, writes start failing, and logging never recovers.
+static constexpr uint32_t kLogMaxBytes = 1536UL * 1024;
 static constexpr uint32_t kHistScanBytes = 64UL * 1024;      // tail read to rebuild the trend
 // The NowCast wants 12 hours. At a couple of minutes per reading from a handful of nodes that
 // is a few thousand lines, so its rebuild reads a longer tail than the sparkline's.
@@ -177,6 +180,7 @@ static Adafruit_SPIFlash qspi(&flashTransport);
 static FatFileSystem fatfs;
 static File logFile;
 static bool logReady = false;
+static bool logDirty = false;
 static uint32_t logSyncedMs = 0;
 static uint32_t logRecords = 0;
 
@@ -256,14 +260,30 @@ static void logAppend(const NodeRow &row, bool env) {
     if (!env && !isnan(aqVals[i])) logFile.print(aqVals[i], 2);
   }
   logFile.println();
-  logRecords++;
-
-  uint32_t now = millis();
-  if (now - logSyncedMs >= kLogSyncMs) {
-    logFile.sync();
-    logSyncedMs = now;
+  // A full filesystem fails every write from here on, so say so once rather than keep
+  // counting records that never reached the flash.
+  if (logFile.getWriteError()) {
+    logFile.clearWriteError();
+    logFile.close();
+    logReady = false;
+    Serial.println("Log write failed; telemetry logging off.");
+    return;
   }
+  logRecords++;
+  logDirty = true;
   if (logFile.size() >= kLogMaxBytes) logRotate();
+}
+
+// Each sync rewrites the directory entry and the FAT, so they are spaced out. Driven from
+// loop() rather than from the write: a reading that lands and is then followed by silence
+// must still reach the flash inside the window, not wait for the next reading.
+static void logSyncDue() {
+  if (!logReady || !logDirty) return;
+  const uint32_t now = millis();
+  if (now - logSyncedMs < kLogSyncMs) return;
+  logFile.sync();
+  logSyncedMs = now;
+  logDirty = false;
 }
 
 // strtok collapses repeated delimiters, which would shift every column on a row with
@@ -283,49 +303,70 @@ static bool csvField(const char *line, int index, char *out, size_t cap) {
   return true;
 }
 
-// Refill the NowCast from the log, so an AQI is on screen at boot instead of two hours later.
-// This is the whole reason the log is worth keeping: the radio can only tell us the present.
-static void aqiLoad() {
+// Walk the tail of the log oldest line first, crossing into the retained generation when the
+// active file is shorter than the window. Rotation leaves the active file holding only its
+// header, so without this a reboot just after one restores nothing at all.
+static void logScanTail(uint32_t tailBytes, void (*fn)(const char *line)) {
   if (!logReady) return;
   logFile.sync();
-  File f = fatfs.open(kLogPath, FILE_READ);
-  if (!f) return;
-  uint32_t size = f.size();
-  uint32_t from = size > kAqiScanBytes ? size - kAqiScanBytes : 0;
-  f.seek(from);
-  bool partial = from > 0;  // seeking lands mid-line unless we started at the top
-  char line[192];
-  size_t n = 0;
-  char field[24];
-  uint32_t loaded = 0;
-  while (f.available()) {
-    int c = f.read();
-    if (c != '\n') {
-      if (n < sizeof(line) - 1) line[n++] = (char)c;
-      continue;
+  const uint32_t active = logFile.size();
+  const char *paths[2] = {kLogPrevPath, kLogPath};
+  uint32_t budget[2];
+  budget[1] = active < tailBytes ? active : tailBytes;
+  budget[0] = tailBytes - budget[1];
+  for (int i = 0; i < 2; i++) {
+    if (budget[i] == 0) continue;
+    File f = fatfs.open(paths[i], FILE_READ);
+    if (!f) continue;
+    const uint32_t size = f.size();
+    const uint32_t from = size > budget[i] ? size - budget[i] : 0;
+    f.seek(from);
+    bool partial = from > 0;  // seeking lands mid-line unless we started at the top
+    char line[192];
+    size_t n = 0;
+    while (f.available()) {
+      int c = f.read();
+      if (c != '\n') {
+        if (n < sizeof(line) - 1) line[n++] = (char)c;
+        continue;
+      }
+      line[n] = '\0';
+      n = 0;
+      if (partial) {
+        partial = false;
+        continue;
+      }
+      if (strncmp(line, "epoch,", 6) != 0) fn(line);
     }
-    line[n] = '\0';
-    n = 0;
-    if (partial) {
-      partial = false;
-      continue;
-    }
-    const bool has25 = csvField(line, 8, field, sizeof(field)) && field[0];
-    const float pm25 = has25 ? atof(field) : NAN;
-    const bool has10 = csvField(line, 9, field, sizeof(field)) && field[0];
-    const float pm10 = has10 ? atof(field) : NAN;
-    if (!has25 && !has10) continue;
-    if (!csvField(line, 1, field, sizeof(field))) continue;
-    const uint32_t node = strtoul(field, nullptr, 10);
-    if (!csvField(line, 0, field, sizeof(field))) continue;
-    const uint32_t epoch = strtoul(field, nullptr, 10);
-    if (has25) pm25History.add(node, epoch, pm25);
-    if (has10) pm10History.add(node, epoch, pm10);
-    loaded++;
+    f.close();
   }
-  f.close();
+}
+
+// Refill the NowCast from the log, so an AQI is on screen at boot instead of two hours later.
+// This is the whole reason the log is worth keeping: the radio can only tell us the present.
+static uint32_t aqiLoaded = 0;
+
+static void aqiLoadLine(const char *line) {
+  char field[24];
+  const bool has25 = csvField(line, 8, field, sizeof(field)) && field[0];
+  const float pm25 = has25 ? atof(field) : NAN;
+  const bool has10 = csvField(line, 9, field, sizeof(field)) && field[0];
+  const float pm10 = has10 ? atof(field) : NAN;
+  if (!has25 && !has10) return;
+  if (!csvField(line, 1, field, sizeof(field))) return;
+  const uint32_t node = strtoul(field, nullptr, 10);
+  if (!csvField(line, 0, field, sizeof(field))) return;
+  const uint32_t epoch = strtoul(field, nullptr, 10);
+  if (has25) pm25History.add(node, epoch, pm25);
+  if (has10) pm10History.add(node, epoch, pm10);
+  aqiLoaded++;
+}
+
+static void aqiLoad() {
+  aqiLoaded = 0;
+  logScanTail(kAqiScanBytes, aqiLoadLine);
   Serial.print("aqi: ");
-  Serial.print(loaded);
+  Serial.print(aqiLoaded);
   Serial.println(" readings restored from the log");
 }
 
@@ -333,15 +374,29 @@ static void aqiStats() {
   uint32_t now = nowEpoch();
   Serial.print("aqi: clock ");
   Serial.println(now ? "ok" : "not set yet");
-  for (uint8_t i = 0; i < aqi::NowCastSet::kNodes; i++) {
-    uint32_t node;
-    if (!pm25History.nodeAt(i, node)) continue;
+  // Both sets, deduplicated: a node reporting PM10 alone earns an index and has no PM2.5 slot.
+  const aqi::NowCastSet *sets[2] = {&pm25History, &pm10History};
+  uint32_t seen[aqi::NowCastSet::kNodes * 2];
+  uint8_t seenCount = 0;
+  for (int s = 0; s < 2; s++) {
+    for (uint8_t i = 0; i < aqi::NowCastSet::kNodes; i++) {
+      uint32_t node;
+      if (!sets[s]->nodeAt(i, node)) continue;
+      bool dup = false;
+      for (uint8_t j = 0; j < seenCount; j++)
+        if (seen[j] == node) dup = true;
+      if (!dup) seen[seenCount++] = node;
+    }
+  }
+  for (uint8_t k = 0; k < seenCount; k++) {
+    const uint32_t node = seen[k];
     const float c25 = pm25History.concentration(node, now);
     const float c10 = pm10History.concentration(node, now);
+    const uint8_t h25 = pm25History.hoursHeld(node), h10 = pm10History.hoursHeld(node);
     Serial.print("  ");
     Serial.print(node, HEX);
     Serial.print(": ");
-    Serial.print(pm25History.hoursHeld(node));
+    Serial.print(h25 > h10 ? h25 : h10);
     Serial.print("/12 hours, ");
     const int16_t index = aqi::worst(aqi::fromPm25(c25), aqi::fromPm100(c10));
     if (index == aqi::kUnavailable) {
@@ -365,13 +420,17 @@ static void logDump() {
     return;
   }
   logFile.sync();
-  File f = fatfs.open(kLogPath, FILE_READ);
-  if (!f) {
-    Serial.println("Could not reopen the log.");
-    return;
+  // Retained generation first: the restore reads both, so a hand check should see both.
+  const char *paths[2] = {kLogPrevPath, kLogPath};
+  int opened = 0;
+  for (int i = 0; i < 2; i++) {
+    File f = fatfs.open(paths[i], FILE_READ);
+    if (!f) continue;
+    opened++;
+    while (f.available()) Serial.write(f.read());
+    f.close();
   }
-  while (f.available()) Serial.write(f.read());
-  f.close();
+  if (!opened) Serial.println("Could not reopen the log.");
 }
 
 // Syncs are spaced out to spare the directory and FAT sectors, which leaves a window
@@ -383,6 +442,7 @@ static void logFlush() {
   }
   logFile.sync();
   logSyncedMs = millis();
+  logDirty = false;
   Serial.print("synced, ");
   Serial.print(logFile.size());
   Serial.println(" bytes");
@@ -529,6 +589,7 @@ static void applyTelemetry(NodeRow *row, const meshtastic_Telemetry &telemetry) 
     row->pressure = m.has_barometric_pressure ? m.barometric_pressure : NAN;
     row->iaq = m.has_iaq ? (float)m.iaq : NAN;
     row->envTime = nowEpoch();
+    histTrack(*row);
     logAppend(*row, true);
     break;
   }
@@ -934,54 +995,35 @@ static void histAdd(int16_t v) {
   }
 }
 
-// Rebuild one node's trend from the tail of the log, so a reboot or a reflash doesn't
-// start the sparkline from nothing. Scanning forward from a fixed offset is simpler than
-// walking back line by line, and the tail holds far more than kHistLen samples.
+static void histLoadLine(const char *line) {
+  char field[24];
+  if (!csvField(line, 1, field, sizeof(field))) return;
+  if (strtoul(field, nullptr, 10) != histNode) return;
+  if (!csvField(line, 3, field, sizeof(field)) || field[0] == '\0') return;
+  histAdd((int16_t)lroundf(atof(field) * 10.0f));
+  if (csvField(line, 0, field, sizeof(field))) histLastTime = strtoul(field, nullptr, 10);
+}
+
+// Rebuild one node's trend from the log, so a reboot or a reflash doesn't start the
+// sparkline from nothing. The tail holds far more than kHistLen samples.
 static void histLoad(uint32_t node) {
   histCount = 0;
   histLastTime = 0;
-  if (!logReady) return;
-  logFile.sync();
-  File f = fatfs.open(kLogPath, FILE_READ);
-  if (!f) return;
-  uint32_t size = f.size();
-  uint32_t from = size > kHistScanBytes ? size - kHistScanBytes : 0;
-  f.seek(from);
-  bool partial = from > 0;  // seeking lands mid-line unless we started at the top
-  char line[192];
-  size_t n = 0;
-  char field[24];
-  while (f.available()) {
-    int c = f.read();
-    if (c != '\n') {
-      if (n < sizeof(line) - 1) line[n++] = (char)c;
-      continue;
-    }
-    line[n] = '\0';
-    n = 0;
-    if (partial) {
-      partial = false;
-      continue;
-    }
-    if (!csvField(line, 1, field, sizeof(field))) continue;
-    if (strtoul(field, nullptr, 10) != node) continue;
-    if (!csvField(line, 3, field, sizeof(field)) || field[0] == '\0') continue;
-    histAdd((int16_t)lroundf(atof(field) * 10.0f));
-    if (csvField(line, 0, field, sizeof(field))) histLastTime = strtoul(field, nullptr, 10);
-  }
-  f.close();
+  histNode = node;
+  logScanTail(kHistScanBytes, histLoadLine);
+}
+
+// Called as readings arrive rather than as the view draws: leaving the page and coming back
+// must not cost the readings that landed meanwhile, and only a reload could recover them.
+static void histTrack(const NodeRow &row) {
+  if (row.num != histNode || isnan(row.temperature) || row.envTime == histLastTime) return;
+  histLastTime = row.envTime;
+  histAdd((int16_t)lroundf(row.temperature * 10.0f));
 }
 
 static void histPush(const NodeRow &row) {
-  if (row.num != histNode) {
-    histNode = row.num;
-    histLoad(row.num);
-  }
-  // drawStationView runs every refresh; only a new reading is a new sample.
-  if (isnan(row.temperature) || row.envTime == histLastTime)
-    return;
-  histLastTime = row.envTime;
-  histAdd((int16_t)lroundf(row.temperature * 10.0f));
+  if (row.num != histNode) histLoad(row.num);
+  histTrack(row);
 }
 
 static void drawSparkline(int x, int y, int w, int h) {
@@ -1300,10 +1342,12 @@ static void onPress(uint8_t pin) {
   case WIO_KEY_B: setPage(PageNodes); break;
   // Already there: toggle the station view rather than re-selecting the same page.
   case WIO_KEY_A:
-    if (page == PageEnvironment)
+    if (page == PageEnvironment) {
       envStationView = !envStationView;
-    else
+      dirty = true;
+    } else {
       setPage(PageEnvironment);
+    }
     break;
   }
 }
@@ -1352,6 +1396,7 @@ void loop() {
   mt_loop(now);
   pollButtons();
   pollSerialCommand();
+  logSyncDue();
   // A report can finish inside mt_loop and set lastReportDone past the time read above.
   now = millis();
 
