@@ -764,39 +764,51 @@ static void drawFooter() {
 static void drawBigReading(int x, int y, int w, int h, const char *label, const String &value, const char *unit,
                            uint16_t color, const String &note = String(), const uint8_t *icon = nullptr) {
   body.fillRoundRect(x, y, w, h, 8, kPanel);
-  if (icon) body.drawBitmap(x + w - 44, y + h - 38, icon, 32, 32, kGreen);
   body.setTextDatum(TL_DATUM);
   body.setTextFont(2);
   body.setTextColor(kDim, kPanel);
-  body.drawString(label, x + 10, y + 5);
+  body.drawString(label, x + 10, y + 2);
   if (note.length()) {
     body.setTextDatum(TR_DATUM);
-    body.drawString(note, x + w - 10, y + 5);
+    body.drawString(note, x + w - 10, y + 2);
     body.setTextDatum(TL_DATUM);
   }
+  // Under the label, never over it: font 2 is 16 tall and font 6 is 48, so h must be >= 68.
   body.setTextFont(6);
   body.setTextColor(color, kPanel);
-  body.drawString(value, x + 10, y + 14);
+  body.drawString(value, x + 10, y + 18);
+  int right = x + 10 + body.textWidth(value);
   if (unit && *unit) {
-    int vw = body.textWidth(value);
     body.setTextFont(4);
-    body.drawString(unit, x + 14 + vw, y + h - 32);
+    body.drawString(unit, right + 4, y + h - 30);
+    right += 4 + body.textWidth(unit);
   }
+  // The icon only earns its place if the text has not already taken it.
+  if (icon && right < x + w - 44) body.drawBitmap(x + w - 44, y + h - 38, icon, 32, 32, kGreen);
 }
 
 static void drawTile(int x, int y, int w, int h, const char *label, const String &value, uint16_t color,
                      const uint8_t *icon = nullptr, int iconSize = 24) {
   body.fillRoundRect(x, y, w, h, 8, kPanel);
-  if (icon) body.drawBitmap(x + w - iconSize - 8, y + 8, icon, iconSize, iconSize, color);
   body.setTextDatum(TL_DATUM);
   body.setTextFont(2);
+  // The icon only earns its place if the label still fits beside it.
+  const bool withIcon = icon && body.textWidth(label) <= w - 20 - iconSize - 8;
+  if (withIcon) body.drawBitmap(x + w - iconSize - 8, y + 8, icon, iconSize, iconSize, color);
   body.setTextColor(kDim, kPanel);
-  body.drawString(label, x + 10, y + 6);
+  body.drawString(label, x + 10, y + 4);
+  // The value sits on its own line below the label, bottom aligned. A short tile takes the
+  // 16 tall font so the two lines still clear each other.
+  const int labelBottom = y + 4 + 16;
+  int top = y + h - 4 - 26;
   body.setTextFont(4);
-  // A narrow tile can't hold a long value beside its icon; drop a size rather than clip.
-  if (body.textWidth(value) > w - 20 - (icon ? iconSize + 8 : 0)) body.setTextFont(2);
+  if (top < labelBottom) {
+    body.setTextFont(2);
+    top = y + h - 4 - 16;
+  }
+  if (body.textWidth(value) > w - 20 - (withIcon ? iconSize + 8 : 0)) body.setTextFont(2);
   body.setTextColor(color, kPanel);
-  body.drawString(value, x + 10, y + h - 30);
+  body.drawString(value, x + 10, top);
 }
 
 static String uptimeText(uint32_t seconds) {
@@ -1037,36 +1049,36 @@ static void drawStationView(const NodeRow &row) {
   // Which node and how fresh goes beside the heading. On its own line it cost a whole row
   // and, at kBodyHeight - 16, drew straight through the sparkline.
   float temp = kFahrenheit && !isnan(row.temperature) ? row.temperature * 9 / 5 + 32 : row.temperature;
-  drawBigReading(x1, 2, kWidth - gap * 2, 64, "Temperature", fmt(temp, 1, ""), kFahrenheit ? "F" : "C", TFT_WHITE,
+  drawBigReading(x1, 2, kWidth - gap * 2, 68, "Temperature", fmt(temp, 1, ""), kFahrenheit ? "F" : "C", TFT_WHITE,
                  String(row.shortName) + "  " + age(row.envTime), conditionIcon(row));
 
   // Three across: dew point is derived rather than measured, but it is the one that says
   // how the air actually feels, so it earns a tile of its own.
   const int third = (kWidth - gap * 4) / 3;
   const int t1 = gap, t2 = gap * 2 + third, t3 = gap * 3 + third * 2;
-  drawTile(t1, 70, third, 40, "Humidity", fmt(row.humidity, 0, "%"), TFT_WHITE, kIconHumidity16, 16);
+  drawTile(t1, 74, third, 50, "Humidity", fmt(row.humidity, 0, "%"), TFT_WHITE, kIconHumidity16, 16);
   if (!isnan(row.humidity)) {
     // A bar along the bottom of the tile: the number is the reading, this is the feel of it.
     int barW = (int)((third - 20) * constrain(row.humidity, 0.0f, 100.0f) / 100.0f);
-    body.fillRect(t1 + 10, 70 + 40 - 6, third - 20, 3, TFT_BLACK);
-    body.fillRect(t1 + 10, 70 + 40 - 6, barW, 3, kGreen);
+    body.fillRect(t1 + 10, 74 + 50 - 4, third - 20, 3, TFT_BLACK);
+    body.fillRect(t1 + 10, 74 + 50 - 4, barW, 3, kGreen);
   }
   float dew = dewPointC(row.temperature, row.humidity);
   if (kFahrenheit && !isnan(dew)) dew = dew * 9 / 5 + 32;
-  drawTile(t2, 70, third, 40, "Dew point", fmt(dew, 0, kFahrenheit ? "F" : "C"), TFT_WHITE,
+  drawTile(t2, 74, third, 50, "Dew point", fmt(dew, 0, kFahrenheit ? "F" : "C"), TFT_WHITE,
            kIconDroplet16, 16);
-  drawTile(t3, 70, third, 40, "Pressure hPa", fmt(row.pressure, 0, ""), TFT_WHITE, kIconGauge16, 16);
+  drawTile(t3, 74, third, 50, "Pressure hPa", fmt(row.pressure, 0, ""), TFT_WHITE, kIconGauge16, 16);
 
-  int sparkY = 114, sparkH = 74;
+  int sparkY = 128, sparkH = 60;
   if (!isnan(row.iaq) || !isnan(row.voc)) {
     // IAQ is 0-clean; the VOC Index is relative to that node's own baseline, where 100 is
     // normal. Different scales, so they get their own tiles rather than one shared label.
-    drawTile(x1, 114, half, 40, "IAQ", fmt(row.iaq, 0, ""), isnan(row.iaq) || row.iaq <= 150 ? TFT_WHITE : kWarn,
+    drawTile(x1, 128, half, 40, "IAQ", fmt(row.iaq, 0, ""), isnan(row.iaq) || row.iaq <= 150 ? TFT_WHITE : kWarn,
              kIconHaze24);
-    drawTile(x2, 114, half, 40, "VOC Index", fmt(row.voc, 0, ""), isnan(row.voc) || row.voc <= 150 ? TFT_WHITE : kWarn,
+    drawTile(x2, 128, half, 40, "VOC Index", fmt(row.voc, 0, ""), isnan(row.voc) || row.voc <= 150 ? TFT_WHITE : kWarn,
              kIconHaze24);
-    sparkY = 158;
-    sparkH = 30;
+    sparkY = 172;
+    sparkH = 16;
   }
   drawSparkline(x1, sparkY, kWidth - gap * 2, sparkH);
 }
@@ -1147,7 +1159,7 @@ static void drawAqStationView(const NodeRow &row) {
 
   String value = index == aqi::kUnavailable ? String("--") : String(index);
   String note = String(row.shortName) + "  " + age(row.aqTime);
-  drawBigReading(gap, 2, kWidth - gap * 2, 64, "Air Quality Index", value,
+  drawBigReading(gap, 2, kWidth - gap * 2, 68, "Air Quality Index", value,
                  index == aqi::kUnavailable ? "" : aqi::bandLabelShort(aqi::band(index)), aqiColor(index), note,
                  kIconHaze32);
 
@@ -1155,23 +1167,29 @@ static void drawAqStationView(const NodeRow &row) {
   // show both rather than leaving the reader to wonder why they differ.
   const int third = (kWidth - gap * 4) / 3;
   const int t1 = gap, t2 = gap * 2 + third, t3 = gap * 3 + third * 2;
-  drawTile(t1, 70, third, 40, "PM2.5 now", fmt(row.pm25, 0, ""), TFT_WHITE, kIconHaze16, 16);
-  drawTile(t2, 70, third, 40, "PM10 now", fmt(row.pm100, 0, ""), TFT_WHITE, kIconWind16, 16);
-  drawTile(t3, 70, third, 40, "PM2.5 12h", fmt(nowcast, 1, ""), aqiColor(index), kIconGauge16, 16);
+  drawTile(t1, 74, third, 50, "PM2.5 now", fmt(row.pm25, 0, ""), TFT_WHITE);
+  drawTile(t2, 74, third, 50, "PM10 now", fmt(row.pm100, 0, ""), TFT_WHITE);
+  drawTile(t3, 74, third, 50, "PM2.5 12h", fmt(nowcast, 1, ""), aqiColor(index));
 
-  drawTile(t1, 114, third, 40, "CO2 ppm", fmt(row.co2, 0, ""), TFT_WHITE);
-  drawTile(t2, 114, third, 40, "VOC Index", fmt(row.voc, 0, ""), isnan(row.voc) || row.voc <= 150 ? TFT_WHITE : kWarn);
-  drawTile(t3, 114, third, 40, "HCHO ppb", fmt(row.hcho, 0, ""), TFT_WHITE);
+  // Three empty tiles say less than one line explaining the index, so the gas row only
+  // appears when there is a gas to put in it.
+  if (!isnan(row.co2) || !isnan(row.voc) || !isnan(row.hcho)) {
+    drawTile(t1, 128, third, 50, "CO2 ppm", fmt(row.co2, 0, ""), TFT_WHITE);
+    drawTile(t2, 128, third, 50, "VOC Index", fmt(row.voc, 0, ""),
+             isnan(row.voc) || row.voc <= 150 ? TFT_WHITE : kWarn);
+    drawTile(t3, 128, third, 50, "HCHO ppb", fmt(row.hcho, 0, ""), TFT_WHITE);
+    return;
+  }
 
   body.setTextDatum(TL_DATUM);
   body.setTextFont(2);
   body.setTextColor(kDim, TFT_BLACK);
   if (index == aqi::kUnavailable) {
-    body.drawString(String("NowCast needs 2 of the last 3 hours, holding ") +
+    body.drawString(String("Needs 2 of the last 3 hours, holding ") +
                         max(pm25History.hoursHeld(row.num), pm10History.hoursHeld(row.num)) + "/12",
-                    gap + 4, 160);
+                    gap + 4, 132);
   } else {
-    body.drawString("NowCast over 12 hourly means, EPA 2024 bands", gap + 4, 160);
+    body.drawString("NowCast over 12 hourly means, EPA 2024 bands", gap + 4, 132);
   }
 }
 
@@ -1190,25 +1208,22 @@ static void drawAirQualityPage() {
     }
   }
   clampScroll(count);
-  const char *labels[] = {"Node", "AQI", "PM2.5", "PM10", "CO2", "VOC", "HCHO", "Age"};
-  const int xs[] = {8, 108, 148, 186, 224, 262, 300, 318};
-  drawColumnHeader(labels, xs, 8);
+  const char *labels[] = {"Node", "PM2.5", "PM10", "CO2", "VOC", "HCHO", "Age"};
+  const int xs[] = {8, 112, 156, 200, 244, 288, 318};
+  drawColumnHeader(labels, xs, 7);
   for (int i = 0; i < kVisibleRows && scroll + i < (int)count; i++) {
     const NodeRow &row = nodes[order[scroll + i]];
     int y = kRowHeight * (i + 1);
     drawNameCell(row, y);
     body.setTextDatum(TR_DATUM);
-    const int16_t index = aqiFor(row);
-    body.setTextColor(aqiColor(index), TFT_BLACK);
-    body.drawString(index == aqi::kUnavailable ? String("-") : String(index), xs[1], y + 3);
     body.setTextColor(TFT_WHITE, TFT_BLACK);
-    body.drawString(fmt(row.pm25, 0, ""), xs[2], y + 3);
-    body.drawString(fmt(row.pm100, 0, ""), xs[3], y + 3);
-    body.drawString(fmt(row.co2, 0, ""), xs[4], y + 3);
-    body.drawString(fmt(row.voc, 0, ""), xs[5], y + 3);
-    body.drawString(fmt(row.hcho, 0, ""), xs[6], y + 3);
+    body.drawString(fmt(row.pm25, 0, ""), xs[1], y + 3);
+    body.drawString(fmt(row.pm100, 0, ""), xs[2], y + 3);
+    body.drawString(fmt(row.co2, 0, ""), xs[3], y + 3);
+    body.drawString(fmt(row.voc, 0, ""), xs[4], y + 3);
+    body.drawString(fmt(row.hcho, 0, ""), xs[5], y + 3);
     body.setTextColor(kDim, TFT_BLACK);
-    body.drawString(age(row.aqTime), xs[7], y + 3);
+    body.drawString(age(row.aqTime), xs[6], y + 3);
   }
 }
 
